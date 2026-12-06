@@ -1,0 +1,14 @@
+{
+  "name": "webhook-receiver",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "GitHub webhook receiver for project-showcase-mcp",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "dependencies": {
+    "express": "^4.21.0"
+  }
+}
