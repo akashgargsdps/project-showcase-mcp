@@ -16,19 +16,19 @@ export const ShowcaseOverrideSchema = z.object({
 export type ShowcaseOverride = z.infer<typeof ShowcaseOverrideSchema>;
 
 /**
- * Fetch .showcase.json from a repository
+ * Fetch .showcase.json from a repository (uses repo default branch if ref is omitted)
  */
 export async function fetchShowcaseOverride(
   owner: string,
   repo: string,
-  ref: string = 'main'
+  ref?: string
 ): Promise<ShowcaseOverride | null> {
   try {
     const { data } = await github.repos.getContent({
       owner,
       repo,
       path: '.showcase.json',
-      ref,
+      ...(ref ? { ref } : {}),
     });
 
     if ('content' in data && data.content) {
@@ -73,15 +73,13 @@ export async function hasFeaturedTopic(
 export async function isProjectFeatured(
   owner: string,
   repo: string,
-  ref: string = 'main'
+  ref?: string
 ): Promise<boolean> {
-  // First check .showcase.json
   const override = await fetchShowcaseOverride(owner, repo, ref);
   if (override?.featured !== undefined) {
     return override.featured;
   }
 
-  // Fall back to GitHub topic
   return hasFeaturedTopic(owner, repo);
 }
 
@@ -101,6 +99,11 @@ export function applyOverride(
     liveUrl: override.liveUrl ?? base.liveUrl,
     stack: override.stack ?? base.stack,
     topics: override.topics ?? base.topics,
-    // Note: screenshotUrl and hideFromPortfolio would be handled separately
+    screenshots: override.screenshotUrl
+      ? {
+          desktop: base.screenshots.desktop ?? override.screenshotUrl,
+          mobile: base.screenshots.mobile,
+        }
+      : base.screenshots,
   };
 }

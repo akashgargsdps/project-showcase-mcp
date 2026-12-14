@@ -59,6 +59,7 @@ vi.mock('./enrichment/stack', () => ({
 // Mock the screenshots module
 vi.mock('./screenshots', () => ({
   captureScreenshotsForProjects: vi.fn().mockResolvedValue([]),
+  refreshScreenshotsForProjects: vi.fn().mockResolvedValue([]),
   ScreenshotConfig: {},
 }));
 
@@ -175,6 +176,16 @@ describe('store', () => {
     it('should populate summary from extractSummary', async () => {
       const projects = await initializeStore();
       expect(projects[0].summary).toBe('This is a test repository. It has multiple sentences.');
+    });
+
+    it('should filter out projects with hideFromPortfolio override', async () => {
+      const { fetchShowcaseOverride } = await import('./github/overrides');
+      vi.mocked(fetchShowcaseOverride).mockImplementationOnce(async (_owner, repo) =>
+        repo === 'test-repo' ? { hideFromPortfolio: true } : null
+      );
+      const projects = await initializeStore();
+      expect(projects.length).toBe(1);
+      expect(projects[0].slug).toBe('another-repo');
     });
   });
 

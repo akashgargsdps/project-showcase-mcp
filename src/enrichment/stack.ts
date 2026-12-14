@@ -77,6 +77,11 @@ export function detectStackFromManifests(
   }
 
   // Check Cargo.toml (Rust)
+  if (manifests.cargoToml) {
+    detected.add('Rust');
+  }
+
+  // Check go.mod (Go)
   if (manifests.goMod) {
     detected.add('Go');
   }

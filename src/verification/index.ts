@@ -4,6 +4,7 @@ import { createHash } from 'crypto';
 import { writeFileSync, readFileSync, mkdirSync, existsSync } from 'fs';
 import { resolve } from 'path';
 import { tmpdir } from 'os';
+import { assertSafePublicUrl } from '../security/guards';
 
 export interface VerificationConfig {
   enabled: boolean
@@ -11,6 +12,7 @@ export interface VerificationConfig {
   maxRounds: number
   maxCallsPerRun: number
   cacheDir: string
+  checkLiveUrl?: boolean
 }
 
 export interface VerificationResult {
@@ -45,6 +47,7 @@ const DEFAULT_CONFIG: VerificationConfig = {
   maxRounds: 2,
   maxCallsPerRun: 50,
   cacheDir: resolve(tmpdir(), 'project-showcase-verification'),
+  checkLiveUrl: !process.env.VITEST,
 };
 
 // In-memory stats tracking
@@ -59,8 +62,32 @@ let verificationStats = {
   },
 };
 
+const VERIFICATION_PROMPT_VERSION = '2.0';
+
+// Static system prompt prefix for Anthropic prompt caching
+const VERIFICATION_SYSTEM_PROMPT = `You are a fact-checker for a developer portfolio. Verify the accuracy of a project's enriched portfolio card data against the repository evidence provided in the user message (README excerpt, detected GitHub languages, and live URL reachability check).
+
+## Verification Rubric
+Check each field for accuracy:
+1. **Summary** - Does it accurately reflect the README excerpt? (No hallucination, no marketing fluff)
+2. **Stack** - Are the listed technologies supported by the repository languages and README?
+3. **Live URL** - If a liveUrl is present, did the reachability check succeed (HTTP < 400)?
+4. **Featured** - Is this legitimately a featured project?
+5. **Topics** - Are the GitHub topics consistent with the project?
+
+## Response Format
+Return ONLY a valid JSON object (no markdown fences or extra prose):
+{
+  "verdict": "pass" | "fail" | "partial",
+  "confidence": 0.0-1.0,
+  "issues": [
+    {"field": "summary|stack|liveUrl|featured|topics", "severity": "error|warning|info", "message": "...", "expected": "...", "actual": "..."}
+  ]
+}`;
+
 function getCacheKey(project: Project, round: number, promptVersion: string): string {
-  const content = `${project.slug}:${project.liveUrl}:${project.summary}:${project.stack.join(',')}:${round}:${promptVersion}`;
+  const readmeHash = createHash('sha256').update(project.readmeExcerpt || '').digest('hex').slice(0, 12);
+  const content = `${project.slug}:${project.liveUrl}:${project.summary}:${project.stack.join(',')}:${readmeHash}:${round}:${promptVersion}`;
   return createHash('sha256').update(content).digest('hex').slice(0, 32);
 }
 
@@ -70,9 +97,9 @@ interface CachedVerificationResult {
   timestamp: number;
 }
 
-function loadFromDiskCache(key: string): CachedVerificationResult | null {
+function loadFromDiskCache(key: string, cacheDir: string): CachedVerificationResult | null {
   try {
-    const cachePath = resolve(DEFAULT_CONFIG.cacheDir, `${key}.json`);
+    const cachePath = resolve(cacheDir, `${key}.json`);
     if (existsSync(cachePath)) {
       const content = readFileSync(cachePath, 'utf-8');
       return JSON.parse(content) as CachedVerificationResult;
@@ -83,69 +110,50 @@ function loadFromDiskCache(key: string): CachedVerificationResult | null {
   return null;
 }
 
-function saveToDiskCache(key: string, data: CachedVerificationResult): void {
+function saveToDiskCache(key: string, cacheDir: string, data: CachedVerificationResult): void {
   try {
-    mkdirSync(DEFAULT_CONFIG.cacheDir, { recursive: true });
-    const cachePath = resolve(DEFAULT_CONFIG.cacheDir, `${key}.json`);
+    mkdirSync(cacheDir, { recursive: true });
+    const cachePath = resolve(cacheDir, `${key}.json`);
     writeFileSync(cachePath, JSON.stringify(data, null, 2));
   } catch {
     // Ignore cache errors
   }
 }
 
-const VERIFICATION_PROMPT_VERSION = '1.0';
-
-const VERIFICATION_SYSTEM_PROMPT = `You are a fact-checker for a developer portfolio. Verify the accuracy of a project's enriched data against its GitHub repository.
-
-## Project Data to Verify
-- **Slug**: {slug}
-- **Title**: {title}
-- **Summary**: {summary}
-- **Stack**: {stack}
-- **Live URL**: {liveUrl}
-- **Repo URL**: {repoUrl}
-- **Topics**: {topics}
-- **Featured**: {featured}
-
-## Verification Rubric
-Check each field for accuracy:
-1. **Summary** - Does it accurately reflect the project's README? (No hallucination, no marketing fluff)
-2. **Stack** - Are the detected technologies actually used in the repo? (Check languages, package.json, manifests)
-3. **Live URL** - Does the URL exist and show the project? (Not a 404, not a placeholder)
-4. **Featured** - Is this legitimately a featured project?
-5. **Topics** - Are the GitHub topics accurate?
-
-## Response Format
-Return a JSON object with:
-{
-  "verdict": "pass" | "fail" | "partial",
-  "confidence": 0.0-1.0,
-  "issues": [
-    {"field": "summary|stack|liveUrl|featured|topics", "severity": "error|warning|info", "message": "...", "expected": "...", "actual": "..."}
-  ]
+function parseVerifierJson(rawText: string): { verdict: string; confidence: number; issues: VerificationIssue[] } {
+  const trimmed = rawText.trim();
+  const stripped = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(stripped) as { verdict: string; confidence: number; issues: VerificationIssue[] };
 }
 
-Only return the JSON. No extra text.`;
+async function probeLiveUrl(liveUrl: string | null): Promise<string> {
+  if (!liveUrl) return 'none';
+  try {
+    assertSafePublicUrl(liveUrl);
+    const res = await fetch(liveUrl, {
+      method: 'HEAD',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(5000),
+    });
+    return `HTTP ${res.status}`;
+  } catch (err) {
+    return `unreachable (${(err as Error).message})`;
+  }
+}
 
 async function callVerifier(
   anthropic: Anthropic,
   project: Project,
-  round: number
+  round: number,
+  config: VerificationConfig
 ): Promise<{ verdict: string; confidence: number; issues: VerificationIssue[] }> {
-  const systemPrompt = VERIFICATION_SYSTEM_PROMPT
-    .replace('{slug}', project.slug)
-    .replace('{title}', project.name)
-    .replace('{summary}', project.summary || project.description || 'No summary')
-    .replace('{stack}', project.stack.join(', ') || 'None detected')
-    .replace('{liveUrl}', project.liveUrl || 'None')
-    .replace('{repoUrl}', project.url)
-    .replace('{topics}', project.topics.join(', ') || 'None')
-    .replace('{featured}', project.featured.toString());
-
   const cacheKey = getCacheKey(project, round, VERIFICATION_PROMPT_VERSION);
 
   // Check disk cache first
-  const cached = loadFromDiskCache(cacheKey);
+  const cached = loadFromDiskCache(cacheKey, config.cacheDir);
   if (cached) {
     verificationStats.cacheHits++;
     verificationStats.promptCache.inputTokens += cached.inputTokens || 0;
@@ -156,34 +164,62 @@ async function callVerifier(
   verificationStats.cacheMisses++;
   verificationStats.totalCalls++;
 
-  // Call LLM
+  const liveUrlStatus = config.checkLiveUrl ? await probeLiveUrl(project.liveUrl) : 'not_checked';
+  const userMessage = [
+    `## Project Card Data (Verification Round ${round})`,
+    `- **Slug**: ${project.slug}`,
+    `- **Title**: ${project.name}`,
+    `- **Summary**: ${project.summary || project.description || 'No summary'}`,
+    `- **Stack**: ${project.stack.join(', ') || 'None detected'}`,
+    `- **Live URL**: ${project.liveUrl || 'None'} (probe: ${liveUrlStatus})`,
+    `- **Repo URL**: ${project.url}`,
+    `- **Topics**: ${project.topics.join(', ') || 'None'}`,
+    `- **Featured**: ${project.featured.toString()}`,
+    '',
+    '## Ground Truth Evidence',
+    `- **Detected Languages (bytes)**: ${JSON.stringify(project.languages || {})}`,
+    `- **README Excerpt**:\n${project.readmeExcerpt ? project.readmeExcerpt.slice(0, 1500) : '(unavailable)'}`,
+  ].join('\n');
+
   const response = await anthropic.messages.create({
-    model: DEFAULT_CONFIG.model,
+    model: config.model,
     max_tokens: 1024,
     temperature: 0,
-    system: systemPrompt,
+    system: [
+      {
+        type: 'text',
+        text: VERIFICATION_SYSTEM_PROMPT,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        cache_control: { type: 'ephemeral' } as any,
+      },
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ] as any,
     messages: [
-      { role: 'user', content: 'Please verify this project data.' },
+      { role: 'user', content: userMessage },
     ],
   });
 
-  // Track prompt cache stats (basic usage tracking for current SDK version)
   if (response.usage) {
     verificationStats.promptCache.inputTokens += response.usage.input_tokens || 0;
     verificationStats.promptCache.outputTokens += response.usage.output_tokens || 0;
+    verificationStats.promptCache.hitRatio =
+      verificationStats.cacheHits / Math.max(1, verificationStats.cacheHits + verificationStats.cacheMisses);
   }
 
   const text = response.content[0]?.type === 'text' ? response.content[0].text : '{}';
 
   let result: { verdict: string; confidence: number; issues: VerificationIssue[] };
   try {
-    result = JSON.parse(text);
+    result = parseVerifierJson(text);
   } catch {
-    result = { verdict: 'fail', confidence: 0, issues: [{ field: 'parse', severity: 'error', message: 'Failed to parse verifier response' }] };
+    result = {
+      verdict: 'fail',
+      confidence: 0,
+      issues: [{ field: 'parse', severity: 'error', message: 'Failed to parse verifier response' }],
+    };
   }
 
-  // Save to disk cache
-  saveToDiskCache(cacheKey, {
+  saveToDiskCache(cacheKey, config.cacheDir, {
     result,
     inputTokens: response.usage?.input_tokens,
     timestamp: Date.now(),
@@ -197,7 +233,7 @@ export async function verifyProject(
   anthropic: Anthropic,
   config: Partial<VerificationConfig> = {}
 ): Promise<VerificationResult> {
-  const finalConfig = { ...DEFAULT_CONFIG, ...config };
+  const finalConfig: VerificationConfig = { ...DEFAULT_CONFIG, ...config };
 
   if (!finalConfig.enabled) {
     return {
@@ -222,30 +258,26 @@ export async function verifyProject(
   for (let round = 1; round <= finalConfig.maxRounds; round++) {
     rounds++;
 
-    // Check call limit
     if (verificationStats.totalCalls >= finalConfig.maxCallsPerRun) {
       allIssues.push({ field: 'limit', severity: 'warning', message: `Max calls per run (${finalConfig.maxCallsPerRun}) reached` });
       break;
     }
 
-    const result = await callVerifier(anthropic, project, round);
+    const result = await callVerifier(anthropic, project, round, finalConfig);
 
-    allIssues = [...allIssues, ...result.issues];
-    finalConfidence = Math.max(finalConfidence, result.confidence);
+    allIssues = [...allIssues, ...(result.issues || [])];
+    finalConfidence = Math.max(finalConfidence, result.confidence || 0);
 
-    // If pass with high confidence, we can stop early
     if (result.verdict === 'pass' && result.confidence > 0.9) {
       finalVerdict = 'pass';
       break;
     }
 
-    // If fail, we can stop
     if (result.verdict === 'fail') {
       finalVerdict = 'fail';
       break;
     }
 
-    // Otherwise continue to next round
     finalVerdict = 'partial';
   }
 

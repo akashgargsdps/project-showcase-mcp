@@ -171,6 +171,34 @@ describe('verification', () => {
       expect(result.promptCacheStats.inputTokens).toBeGreaterThanOrEqual(0);
       expect(result.promptCacheStats.outputTokens).toBeGreaterThanOrEqual(0);
     });
+
+    it('should strip markdown JSON fences from LLM response', async () => {
+      mockCreate.mockResolvedValueOnce({
+        content: [{
+          type: 'text',
+          text: '```json\n{"verdict":"pass","confidence":0.92,"issues":[]}\n```',
+        }],
+        usage: { input_tokens: 150, output_tokens: 30 },
+      });
+      const result = await verifyProject(mockProject, mockAnthropic, { enabled: true, maxRounds: 1 });
+      expect(result.verdict).toBe('pass');
+      expect(result.confidence).toBe(0.92);
+      expect(result.issues).toEqual([]);
+    });
+
+    it('should send static cached system prompt and README ground truth in user message', async () => {
+      const projectWithReadme: Project = {
+        ...mockProject,
+        readmeExcerpt: 'Verified README text mentioning TypeScript and React.',
+      };
+      await verifyProject(projectWithReadme, mockAnthropic, { enabled: true, maxRounds: 1, model: 'claude-test-model' });
+      expect(mockCreate).toHaveBeenCalledTimes(1);
+      const callArg = mockCreate.mock.calls[0][0];
+      expect(callArg.model).toBe('claude-test-model');
+      expect(Array.isArray(callArg.system)).toBe(true);
+      expect(callArg.system[0].cache_control).toEqual({ type: 'ephemeral' });
+      expect(callArg.messages[0].content).toContain('Verified README text mentioning TypeScript and React.');
+    });
   });
 
   describe('verifyProjects', () => {

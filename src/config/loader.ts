@@ -19,7 +19,8 @@ const DEFAULT_CONFIG: Config = {
     uploadTo: 'github-releases',
     targetRepo: '',
     viewport: { desktop: [1280, 800], mobile: [390, 844] },
-    waitUntil: 'networkidle',
+    fullPage: false,
+    waitUntil: 'domcontentloaded',
     timeoutMs: 30000,
   },
   verification: {
@@ -108,6 +109,12 @@ export function loadConfig(configPath?: string): Config {
 
   // Resolve env vars
   const resolved = resolveEnvVars(merged);
+  if (!resolved.github.username && process.env.GITHUB_USERNAME) {
+    resolved.github.username = process.env.GITHUB_USERNAME;
+  }
+  if (!resolved.github.token && process.env.GITHUB_TOKEN) {
+    resolved.github.token = process.env.GITHUB_TOKEN;
+  }
 
   // Validate with Zod
   const result = ConfigSchema.safeParse(resolved);

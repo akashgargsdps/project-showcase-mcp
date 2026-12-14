@@ -4,6 +4,7 @@ import { verifyProjects, VerificationResult } from '../../verification';
 import { Anthropic } from '@anthropic-ai/sdk';
 import { writeFileSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
+import { resolveSafeOutputPath } from '../../security/guards';
 
 // Zod schema for export_portfolio_json tool input
 export const exportPortfolioJsonSchema = z.object({
@@ -58,8 +59,10 @@ export async function exportPortfolioJson(input: ExportPortfolioJsonInput): Prom
   }
 
   try {
+    const safeOutPath = resolveSafeOutputPath(outPath);
+
     // Ensure directory exists
-    mkdirSync(dirname(outPath), { recursive: true });
+    mkdirSync(dirname(safeOutPath), { recursive: true });
 
     // Write projects.json with only the fields needed for portfolio cards
     const portfolioData = projects.map((p, index) => {
@@ -91,11 +94,11 @@ export async function exportPortfolioJson(input: ExportPortfolioJsonInput): Prom
       return base;
     });
 
-    writeFileSync(outPath, JSON.stringify(portfolioData, null, 2));
+    writeFileSync(safeOutPath, JSON.stringify(portfolioData, null, 2));
 
     return {
       status: 'success',
-      message: `Exported ${projects.length} projects to ${outPath}`,
+      message: `Exported ${projects.length} projects to ${safeOutPath}`,
       verifyRun: verify,
       count: projects.length,
       verificationSummary: verify ? {

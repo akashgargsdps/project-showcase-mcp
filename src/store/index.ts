@@ -1,6 +1,6 @@
 import { extractSummary } from '../github/readme';
 import { fullStackDetection } from '../enrichment/stack';
-import { captureScreenshotsForProjects, ScreenshotConfig } from '../screenshots';
+import { refreshScreenshotsForProjects, ScreenshotConfig, ScreenshotResult } from '../screenshots';
 import { github } from '../github/client';
 import { fetchShowcaseOverride, isProjectFeatured, applyOverride } from '../github/overrides';
 import { getConfig, getScreenshotConfig } from '../config/loader';
@@ -11,6 +11,7 @@ export interface Project {
   fullName: string
   description: string | null
   summary: string
+  readmeExcerpt?: string
   url: string
   homepage: string | null
   liveUrl: string | null
@@ -41,6 +42,7 @@ let store: ProjectStore = {
 };
 
 const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+const ENRICH_CONCURRENCY = 5;
 
 function generateSlug(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
@@ -61,7 +63,6 @@ async function fetchReadme(fullName: string): Promise<string> {
     const [owner, repo] = fullName.split('/');
     const { data } = await github.repos.getReadme({ owner, repo });
     if (data.content) {
-      // Content is base64 encoded
       return Buffer.from(data.content, 'base64').toString('utf-8');
     }
     return '';
@@ -70,68 +71,156 @@ async function fetchReadme(fullName: string): Promise<string> {
   }
 }
 
+async function fetchTextFile(owner: string, repo: string, path: string, ref?: string): Promise<string | null> {
+  if (!github?.repos?.getContent) {
+    return null;
+  }
+  try {
+    const { data } = await github.repos.getContent({
+      owner,
+      repo,
+      path,
+      ...(ref ? { ref } : {}),
+    });
+    if ('content' in data && data.content) {
+      return Buffer.from(data.content, 'base64').toString('utf-8');
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchManifests(owner: string, repo: string, ref?: string): Promise<{
+  packageJson?: { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
+  requirementsTxt?: string;
+  pyprojectToml?: string;
+  cargoToml?: string;
+  goMod?: string;
+}> {
+  if (!github?.repos?.getContent) {
+    return {};
+  }
+  const [pkgRaw, reqRaw, pyRaw, cargoRaw, goRaw] = await Promise.all([
+    fetchTextFile(owner, repo, 'package.json', ref),
+    fetchTextFile(owner, repo, 'requirements.txt', ref),
+    fetchTextFile(owner, repo, 'pyproject.toml', ref),
+    fetchTextFile(owner, repo, 'Cargo.toml', ref),
+    fetchTextFile(owner, repo, 'go.mod', ref),
+  ]);
+
+  let packageJson: { dependencies?: Record<string, string>; devDependencies?: Record<string, string> } | undefined;
+  if (pkgRaw) {
+    try {
+      packageJson = JSON.parse(pkgRaw);
+    } catch {
+      // Ignore malformed package.json
+    }
+  }
+
+  return {
+    ...(packageJson ? { packageJson } : {}),
+    ...(reqRaw ? { requirementsTxt: reqRaw } : {}),
+    ...(pyRaw ? { pyprojectToml: pyRaw } : {}),
+    ...(cargoRaw ? { cargoToml: cargoRaw } : {}),
+    ...(goRaw ? { goMod: goRaw } : {}),
+  };
+}
+
 /**
  * Initialize the store with projects from GitHub
  */
 export async function initializeStore(
   allowlist?: string[],
-  skipForks = true,
-  skipArchived = true
+  skipForks?: boolean,
+  skipArchived?: boolean
 ): Promise<Project[]> {
-  // Import listRepos dynamically to avoid circular deps
+  let cfg;
+  try {
+    cfg = getConfig();
+  } catch {
+    cfg = undefined;
+  }
+
+  const effectiveAllowlist = allowlist ?? (cfg?.github?.allowlist?.length ? cfg.github.allowlist : undefined);
+  const effectiveSkipForks = skipForks ?? !(cfg?.github?.includeForks ?? false);
+  const effectiveSkipArchived = skipArchived ?? !(cfg?.github?.includeArchived ?? false);
+  const effectiveUsername = cfg?.github?.username || undefined;
+
   const { listRepos } = await import('../github/client');
-  const repos = await listRepos({ allowlist, skipForks, skipArchived });
+  const repos = await listRepos({
+    allowlist: effectiveAllowlist,
+    skipForks: effectiveSkipForks,
+    skipArchived: effectiveSkipArchived,
+    ...(effectiveUsername ? { username: effectiveUsername } : {}),
+  });
 
   const projects: Project[] = [];
 
-  for (const repo of repos) {
-    const slug = generateSlug(repo.name);
-    const [owner, repoName] = repo.fullName.split('/');
+  for (let i = 0; i < repos.length; i += ENRICH_CONCURRENCY) {
+    const batch = repos.slice(i, i + ENRICH_CONCURRENCY);
+    const enrichedBatch = await Promise.all(
+      batch.map(async (repo): Promise<Project | null> => {
+        const slug = generateSlug(repo.name);
+        const [owner, repoName] = repo.fullName.split('/');
+        const ref = repo.defaultBranch;
 
-    // Fetch languages
-    const languages = await fetchLanguages(repo.fullName);
+        const [languages, readmeContent, manifests, override] = await Promise.all([
+          fetchLanguages(repo.fullName),
+          fetchReadme(repo.fullName),
+          fetchManifests(owner, repoName, ref),
+          fetchShowcaseOverride(owner, repoName, ref),
+        ]);
 
-    // Fetch README and extract summary
-    const readmeContent = await fetchReadme(repo.fullName);
-    const summary = extractSummary(readmeContent);
+        if (override?.hideFromPortfolio) {
+          return null;
+        }
 
-    // Detect stack from languages + manifests (would need manifest fetching for full implementation)
-    const stack = fullStackDetection(languages, {});
+        const summary = extractSummary(readmeContent);
+        const stack = fullStackDetection(languages, manifests);
 
-    // Check if featured (uses .showcase.json or 'featured' topic)
-    const featured = await isProjectFeatured(owner, repoName);
+        let featured: boolean;
+        if (override?.featured !== undefined) {
+          featured = override.featured;
+        } else if (repo.topics?.includes('featured')) {
+          featured = true;
+        } else {
+          featured = await isProjectFeatured(owner, repoName, ref);
+        }
 
-    // Fetch .showcase.json override
-    const override = await fetchShowcaseOverride(owner, repoName);
+        const baseProject: Project = {
+          slug,
+          name: repo.name,
+          fullName: repo.fullName,
+          description: repo.description,
+          summary,
+          ...(readmeContent ? { readmeExcerpt: readmeContent.slice(0, 2000) } : {}),
+          url: repo.url,
+          homepage: repo.homepage,
+          liveUrl: repo.homepage && repo.homepage.startsWith('http') ? repo.homepage : null,
+          private: repo.private,
+          fork: repo.fork,
+          archived: repo.archived,
+          topics: repo.topics,
+          stack,
+          featured,
+          screenshots: {
+            desktop: null,
+            mobile: null,
+          },
+          languages,
+          lastUpdated: new Date().toISOString(),
+        };
 
-    // Build base project
-    const baseProject: Project = {
-      slug,
-      name: repo.name,
-      fullName: repo.fullName,
-      description: repo.description,
-      summary,
-      url: repo.url,
-      homepage: repo.homepage,
-      liveUrl: repo.homepage && repo.homepage.startsWith('http') ? repo.homepage : null,
-      private: repo.private,
-      fork: repo.fork,
-      archived: repo.archived,
-      topics: repo.topics,
-      stack,
-      featured,
-      screenshots: {
-        desktop: null,
-        mobile: null,
-      },
-      languages,
-      lastUpdated: new Date().toISOString(),
-    };
+        return applyOverride(baseProject, override);
+      })
+    );
 
-    // Apply overrides
-    const project = applyOverride(baseProject, override);
-
-    projects.push(project);
+    for (const item of enrichedBatch) {
+      if (item) {
+        projects.push(item);
+      }
+    }
   }
 
   store = {
@@ -162,7 +251,11 @@ export function isCacheValid(): boolean {
 export async function refreshProjectScreenshots(
   slugs: string[],
   screenshotConfig?: Partial<ScreenshotConfig>
-): Promise<void> {
+): Promise<ScreenshotResult[]> {
+  if (!isCacheValid()) {
+    await initializeStore();
+  }
+
   const config = getConfig();
   const finalConfig = { ...getScreenshotConfig(config), ...screenshotConfig };
 
@@ -172,23 +265,27 @@ export async function refreshProjectScreenshots(
 
   const projectsWithUrls = projectsToRefresh.filter(p => p.liveUrl);
 
-  if (projectsWithUrls.length === 0) return;
+  if (projectsWithUrls.length === 0) {
+    return [];
+  }
 
-  const results = await captureScreenshotsForProjects(
+  const results = await refreshScreenshotsForProjects(
     projectsWithUrls.map(p => ({ slug: p.slug, liveUrl: p.liveUrl! })),
+    github,
     finalConfig
   );
 
-  // Update store with screenshot URLs
   for (const result of results) {
     const projectIndex = store.projects.findIndex(p => p.slug === result.slug);
-    if (projectIndex !== -1) {
+    if (projectIndex !== -1 && !result.error) {
       store.projects[projectIndex].screenshots = {
-        desktop: result.desktopUrl,
-        mobile: result.mobileUrl,
+        desktop: result.desktopUrl ?? result.desktopPath,
+        mobile: result.mobileUrl ?? result.mobilePath,
       };
     }
   }
+
+  return results;
 }
 
 export function clearCache(): void {

@@ -1,9 +1,10 @@
 import { writeFileSync, mkdirSync } from 'fs';
-import { resolve } from 'path';
+import { dirname } from 'path';
 import { getProjects, initializeStore, isCacheValid } from '../store';
 import { verifyProjects } from '../verification';
 import { Anthropic } from '@anthropic-ai/sdk';
 import { getConfig } from '../config/loader';
+import { resolveSafeOutputPath } from '../security/guards';
 
 export interface ExportOptions {
   outPath: string;
@@ -55,9 +56,9 @@ export async function exportProjects(options: ExportOptions): Promise<void> {
     }
   }
 
-  // Write output file
-  const outputPath = resolve(outPath);
-  mkdirSync(resolve(outputPath, '..'), { recursive: true });
+  // Write output file safely inside workspace
+  const outputPath = resolveSafeOutputPath(outPath);
+  mkdirSync(dirname(outputPath), { recursive: true });
 
   const output = {
     generatedAt: new Date().toISOString(),

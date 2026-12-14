@@ -8,12 +8,13 @@ export const ScreenshotConfigSchema = z.object({
     desktop: z.tuple([z.number().int().positive(), z.number().int().positive()]).default([1280, 800]),
     mobile: z.tuple([z.number().int().positive(), z.number().int().positive()]).default([390, 844]),
   }).default({ desktop: [1280, 800], mobile: [390, 844] }),
-  waitUntil: z.enum(['load', 'domcontentloaded', 'networkidle', 'commit']).default('networkidle'),
+  fullPage: z.boolean().default(false),
+  waitUntil: z.enum(['load', 'domcontentloaded', 'networkidle', 'commit']).default('domcontentloaded'),
   timeoutMs: z.number().int().positive().default(30000),
 });
 
 export const GitHubConfigSchema = z.object({
-  username: z.string().min(1),
+  username: z.string().default(''),
   token: z.string().optional(),
   allowlist: z.array(z.string()).default([]),
   includeForks: z.boolean().default(false),

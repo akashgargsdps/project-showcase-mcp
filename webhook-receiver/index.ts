@@ -1,6 +1,8 @@
 import express, { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { loadConfig } from '../src/config/loader';
+import { clearCache } from '../src/store';
+import { exportProjects } from '../src/cli/export';
 import type { RawBodyRequest } from 'express';
 
 // Type for GitHub webhook payload
@@ -12,7 +14,7 @@ interface GitHubPushPayload {
     owner: { login: string };
   };
   pusher: { name: string };
-  commits: Array<{ id: string; message: string; modified: string[]; added: string[]; removed: string[] }>;
+  commits?: Array<{ id: string; message: string; modified?: string[]; added?: string[]; removed?: string[] }>;
 }
 
 interface GitHubRepositoryPayload {
@@ -21,42 +23,61 @@ interface GitHubRepositoryPayload {
     full_name: string;
     name: string;
     owner: { login: string };
-    topics: string[];
+    topics?: string[];
   };
 }
 
 const app = express();
 app.use(express.json({ verify: (req: RawBodyRequest<Request>, _res, buf) => { req.rawBody = buf; } }));
 
-// Verify GitHub webhook signature
-function verifySignature(req: RawBodyRequest<Request>, secret: string): boolean {
-  const signature = req.headers['x-hub-signature-256'] as string;
-  if (!signature) return false;
+// Verify GitHub webhook signature safely (constant-time, length-checked)
+export function verifySignature(rawBody: Buffer | undefined, signature: string | undefined, secret: string): boolean {
+  if (!signature || !rawBody || !secret) return false;
 
-  const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(req.rawBody).digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+  const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+  const sigBuf = Buffer.from(signature, 'utf-8');
+  const expBuf = Buffer.from(expected, 'utf-8');
+  if (sigBuf.length !== expBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(sigBuf, expBuf);
+}
+
+async function triggerPortfolioRefresh(): Promise<void> {
+  const config = loadConfig();
+  clearCache();
+  await exportProjects({
+    outPath: config.output.portfolioJson,
+    verify: config.verification.enabled && Boolean(process.env.ANTHROPIC_API_KEY),
+    maxRounds: config.verification.maxRounds,
+  });
 }
 
 // Handle push events
 async function handlePushEvent(payload: GitHubPushPayload): Promise<void> {
   const repoFullName = payload.repository.full_name;
-  const ref = payload.ref; // e.g., "refs/heads/main"
-  const branch = ref.replace('refs/heads/', '');
-
+  const branch = payload.ref.replace('refs/heads/', '');
   console.log(`[Webhook] Push to ${repoFullName} on branch ${branch}`);
 
-  // Check if this is a tracked repo
   const config = loadConfig();
-  const isTracked = config.github.allowlist.includes(payload.repository.name);
-
-  if (!isTracked) {
+  if (config.github.allowlist.length > 0 && !config.github.allowlist.includes(payload.repository.name)) {
     console.log(`[Webhook] Repo ${repoFullName} not in allowlist, skipping`);
     return;
   }
 
-  // Check if relevant files changed (README, package.json, .showcase.json, etc.)
-  const relevantFiles = ['README.md', 'package.json', '.showcase.json', 'pnpm-lock.yaml', 'yarn.lock', 'requirements.txt', 'pyproject.toml', 'Cargo.toml', 'go.mod'];
-  const changedFiles = payload.commits.flatMap(c => [...c.modified, ...c.added]);
+  const relevantFiles = [
+    'README.md',
+    'package.json',
+    '.showcase.json',
+    'pnpm-lock.yaml',
+    'yarn.lock',
+    'requirements.txt',
+    'pyproject.toml',
+    'Cargo.toml',
+    'go.mod',
+  ];
+  const commits = payload.commits || [];
+  const changedFiles = commits.flatMap(c => [...(c.modified || []), ...(c.added || [])]);
   const hasRelevantChanges = changedFiles.some(f => relevantFiles.some(rf => f.endsWith(rf)));
 
   if (!hasRelevantChanges) {
@@ -64,10 +85,8 @@ async function handlePushEvent(payload: GitHubPushPayload): Promise<void> {
     return;
   }
 
-  console.log(`[Webhook] Relevant changes detected in ${repoFullName}, triggering refresh`);
-  // In a full implementation, this would trigger the MCP server to refresh the specific project
-  // For now, we just log it - the MCP server would need to be running to handle this
-  // Could use a message queue, file watcher, or HTTP endpoint on the MCP server
+  console.log(`[Webhook] Relevant changes detected in ${repoFullName}, refreshing portfolio export`);
+  await triggerPortfolioRefresh();
 }
 
 // Handle repository events (topics changed, etc.)
@@ -75,10 +94,8 @@ async function handleRepositoryEvent(payload: GitHubRepositoryPayload): Promise<
   const repoFullName = payload.repository.full_name;
   console.log(`[Webhook] Repository event: ${payload.action} on ${repoFullName}`);
 
-  if (payload.action === 'edited' && payload.repository.topics) {
-    const isFeatured = payload.repository.topics.includes('featured');
-    console.log(`[Webhook] Featured topic ${isFeatured ? 'added' : 'removed'} on ${repoFullName}`);
-    // Trigger refresh for this repo
+  if (payload.action === 'edited' || payload.action === 'publicized' || payload.action === 'archived') {
+    await triggerPortfolioRefresh();
   }
 }
 
@@ -89,19 +106,18 @@ app.post('/webhook/github', async (req: RawBodyRequest<Request>, res: Response) 
 
   console.log(`[Webhook] Received ${event} event (delivery: ${deliveryId})`);
 
-  // Load config to get webhook secret
-  let config;
-  try {
-    config = loadConfig();
-  } catch (err) {
-    console.error('[Webhook] Failed to load config:', err);
-    return res.status(500).send('Config error');
-  }
-
-  const secret = process.env.GITHUB_WEBHOOK_SECRET || config.github.token;
-  if (secret && !verifySignature(req, secret)) {
-    console.warn('[Webhook] Invalid signature');
-    return res.status(401).send('Invalid signature');
+  const secret = process.env.GITHUB_WEBHOOK_SECRET;
+  if (!secret) {
+    if (process.env.ALLOW_UNVERIFIED_WEBHOOKS !== 'true') {
+      console.error('[Webhook] GITHUB_WEBHOOK_SECRET not configured');
+      return res.status(500).send('Webhook secret not configured');
+    }
+  } else {
+    const signature = req.headers['x-hub-signature-256'] as string | undefined;
+    if (!verifySignature(req.rawBody, signature, secret)) {
+      console.warn('[Webhook] Invalid signature');
+      return res.status(401).send('Invalid signature');
+    }
   }
 
   try {

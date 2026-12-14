@@ -126,6 +126,13 @@ server.registerPrompt(
 // Set up stdio transport
 const transport = new StdioServerTransport();
 
+function getFlagValue(args: string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  if (idx === -1 || idx + 1 >= args.length) return undefined;
+  const val = args[idx + 1];
+  return val.startsWith('--') ? undefined : val;
+}
+
 // Initialize server with transport
 async function main() {
   // Check for CLI commands first
@@ -135,18 +142,23 @@ async function main() {
     const command = args[0];
 
     if (command === 'export') {
+      const outPath = getFlagValue(args, '--out') || './projects.json';
+      const maxRoundsRaw = getFlagValue(args, '--max-rounds');
+      const maxRounds = maxRoundsRaw ? parseInt(maxRoundsRaw, 10) : 2;
       await exportProjects({
-        outPath: args[args.indexOf('--out') + 1] || './projects.json',
+        outPath,
         verify: args.includes('--verify'),
-        maxRounds: args.indexOf('--max-rounds') !== -1 ? parseInt(args[args.indexOf('--max-rounds') + 1], 10) : 2,
+        maxRounds: Number.isNaN(maxRounds) ? 2 : maxRounds,
       });
       return;
     }
 
     if (command === 'verify') {
+      const maxRoundsRaw = getFlagValue(args, '--max-rounds');
+      const maxRounds = maxRoundsRaw ? parseInt(maxRoundsRaw, 10) : 2;
       await runVerification({
-        slug: args.indexOf('--slug') !== -1 ? args[args.indexOf('--slug') + 1] : undefined,
-        maxRounds: args.indexOf('--max-rounds') !== -1 ? parseInt(args[args.indexOf('--max-rounds') + 1], 10) : 2,
+        slug: getFlagValue(args, '--slug'),
+        maxRounds: Number.isNaN(maxRounds) ? 2 : maxRounds,
         all: args.includes('--all'),
       });
       return;
