@@ -3,7 +3,10 @@ import crypto from 'crypto';
 import { loadConfig } from '../src/config/loader';
 import { clearCache } from '../src/store';
 import { exportProjects } from '../src/cli/export';
-import type { RawBodyRequest } from 'express';
+
+interface RawBodyRequest extends Request {
+  rawBody?: Buffer;
+}
 
 // Type for GitHub webhook payload
 interface GitHubPushPayload {
@@ -28,7 +31,7 @@ interface GitHubRepositoryPayload {
 }
 
 const app = express();
-app.use(express.json({ verify: (req: RawBodyRequest<Request>, _res, buf) => { req.rawBody = buf; } }));
+app.use(express.json({ verify: (req: RawBodyRequest, _res, buf) => { req.rawBody = buf; } }));
 
 // Verify GitHub webhook signature safely (constant-time, length-checked)
 export function verifySignature(rawBody: Buffer | undefined, signature: string | undefined, secret: string): boolean {
@@ -100,7 +103,7 @@ async function handleRepositoryEvent(payload: GitHubRepositoryPayload): Promise<
 }
 
 // Webhook endpoint
-app.post('/webhook/github', async (req: RawBodyRequest<Request>, res: Response) => {
+app.post('/webhook/github', async (req: RawBodyRequest, res: Response) => {
   const event = req.headers['x-github-event'] as string;
   const deliveryId = req.headers['x-github-delivery'] as string;
 

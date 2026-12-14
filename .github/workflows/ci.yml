@@ -55,5 +55,5 @@ jobs:
         working-directory: webhook-receiver
 
       - name: Typecheck webhook receiver
-        run: ../node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --esModuleInterop --skipLibCheck index.ts
+        run: ../node_modules/.bin/tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution bundler --esModuleInterop --skipLibCheck index.ts
         working-directory: webhook-receiver
