@@ -1,40 +1,106 @@
-# Project Showcase MCP
+<div align="center">
 
-An MCP (Model Context Protocol) server that reads GitHub repositories and returns structured data (title, description, README summary, tech stack, screenshots, live link) so a portfolio website's project cards update automatically.
+# 🎨 Project Showcase MCP
 
-## Features
+**Turn Any GitHub Account Into Live, Verified, Screenshot-Ready Portfolio Data**
 
-- **GitHub Integration**: Fetches repo data, languages, README, topics via Octokit
-- **Smart Enrichment**: Detects tech stack from languages + manifest files (package.json, etc.)
-- **README Summarization**: Extracts 2-3 sentence summaries from README content
-- **Screenshot Capture**: Uses Playwright to capture desktop/mobile screenshots of live URLs
-- **GitHub Releases Upload**: Uploads screenshots as release assets to a designated repo
-- **Flexible Featured Logic**: Supports `.showcase.json` per-repo override + GitHub `featured` topic fallback
-- **LLM Verification**: Optional verification loop with prompt caching and disk memoization
-- **MCP Tools**: 6 tools, 1 resource, 1 prompt for portfolio integration
-- **CLI Commands**: `export` and `verify` subcommands for CI/CD
-- **Webhook Receiver**: Separate Express server for GitHub push events
+*An MCP server that indexes your GitHub repositories, detects tech stacks, summarizes READMEs, captures desktop & mobile screenshots with Playwright, and syncs directly to your portfolio site.*
 
-## Quick Start
+<p>
+  <img src="https://img.shields.io/badge/TypeScript-5.x-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript" />
+  <img src="https://img.shields.io/badge/MCP-6%20Tools%20%7C%201%20Resource-00B894?style=for-the-badge" alt="MCP Server" />
+  <img src="https://img.shields.io/badge/Playwright-Screenshots-2EAD33?style=for-the-badge&logo=playwright&logoColor=white" alt="Playwright" />
+  <img src="https://img.shields.io/badge/License-MIT-F7DF1E?style=for-the-badge" alt="MIT License" />
+</p>
 
-```bash
-# Install dependencies
-npm install
+[Architecture](#-architecture) • [Features](#-features) • [MCP Surface](#-mcp-tools-resources--prompts) • [Quick Start](#-quick-start) • [Configuration](#-configuration)
 
-# Copy example env file
-cp .env.example .env
-# Edit .env with your GitHub token and username
+</div>
 
-# Build
-npm run build
+---
 
-# Run MCP server (stdio)
-npm run inspect  # Opens MCP Inspector
+## 🧭 Architecture
+
+```mermaid
+flowchart LR
+    GH["GitHub API (Octokit)"] --> Enrich["Tech Stack & README Enrichment"]
+    Override[".showcase.json Overrides"] --> Enrich
+    Enrich --> Verify["Optional LLM Verification (Cached)"]
+    Verify --> MCP["MCP Server (6 Tools / 1 Resource / 1 Prompt)"]
+    Verify --> PW["Playwright Desktop & Mobile Capture"]
+    PW --> Rel["GitHub Releases Asset Hosting"]
+    MCP --> Export["CLI Export → projects.json"]
+    Webhook["Express Webhook Receiver"] -->|Push / Repo Event| Export
+    Export --> Site["Portfolio Site (Next.js Example)"]
 ```
 
-## Configuration
+---
 
-Create a `.showcase.config.json` in your project root:
+## ✨ Features
+
+| Area | What It Does |
+| :--- | :--- |
+| **GitHub Repository Indexing** | Fetches repos, languages, READMEs, and topics via Octokit with allowlist, fork, and archive filtering. |
+| **Smart Stack Detection** | Automatically infers frameworks & libraries from language stats and manifests (`package.json`, etc.). |
+| **Playwright Visual Capture** | Captures desktop (`1280×800`) and mobile (`390×844`) screenshots of live deployments and uploads them to GitHub Releases. |
+| **Per-Repo Overrides (`.showcase.json`)** | Drop a `.showcase.json` in any repository to customize `featured`, `summary`, `liveUrl`, `stack`, or `hideFromPortfolio`. |
+| **Cached LLM Verification** | Optional multi-round verification with prompt caching and disk memoization to prevent hallucinated project claims. |
+| **Webhook Auto-Sync** | Dedicated `webhook-receiver/` Express server reacts to GitHub `push` and `repository` events with signature verification. |
+| **Security Hardened** | Zod input validation, path traversal guards, SSRF/private-URL blocking (`ALLOW_PRIVATE_URLS`), and stderr-only logging. |
+
+---
+
+## 🧰 MCP Tools, Resources & Prompts
+
+| Type | Name | Purpose |
+| :--- | :--- | :--- |
+| **Tool** | `list_projects` | Filterable project list (`featured`, `topic`, `language`, `limit`) |
+| **Tool** | `get_project` | Fetch structured metadata for a single project by slug |
+| **Tool** | `refresh_screenshots` | Re-capture desktop/mobile Playwright screenshots for specified slugs |
+| **Tool** | `export_portfolio_json` | Export complete `projects.json` for static or SSR portfolios |
+| **Tool** | `verify_project` | Run LLM accuracy verification on a project entry |
+| **Tool** | `verification_stats` | Inspect verification cache hit/miss and token usage stats |
+| **Resource** | `showcase://projects` | Returns the full structured project array |
+| **Prompt** | `write_project_case_study` | Generates a formatted Markdown case study from project data |
+
+---
+
+## 🚀 Quick Start
+
+```bash
+# 1. Install dependencies
+npm install
+
+# 2. Configure environment variables
+cp .env.example .env
+# Set GITHUB_TOKEN and GITHUB_USERNAME (plus optional ANTHROPIC_API_KEY)
+
+# 3. Build & inspect via MCP Inspector
+npm run build
+npm run inspect
+```
+
+### CLI & Next.js Integration
+
+```bash
+# Export verified projects JSON for your portfolio
+npm run export -- --out ./projects.json --verify
+
+# Verify all configured projects
+npm run verify -- --all --max-rounds 2
+
+# Validate configuration
+node dist/index.js config
+```
+
+> See `examples/portfolio-integration/nextjs-portfolio/` for a ready-to-run Next.js App Router consumer.
+
+---
+
+## ⚙️ Configuration
+
+<details>
+<summary><b>📄 <code>.showcase.config.json</code> & <code>.showcase.json</code> Override Examples</b></summary>
 
 ```json
 {
@@ -66,16 +132,7 @@ Create a `.showcase.config.json` in your project root:
 }
 ```
 
-### Environment Variables
-
-- `GITHUB_TOKEN` - GitHub personal access token (repo scope)
-- `GITHUB_USERNAME` - Your GitHub username
-- `ANTHROPIC_API_KEY` - For verification (optional)
-- `GITHUB_WEBHOOK_SECRET` - For webhook receiver (optional)
-
-### Per-Repo Override (`.showcase.json`)
-
-Place a `.showcase.json` in any repo root to override defaults:
+Per-repository `.showcase.json`:
 
 ```json
 {
@@ -88,95 +145,27 @@ Place a `.showcase.json` in any repo root to override defaults:
 }
 ```
 
-## MCP Tools
+</details>
 
-| Tool | Description |
-|------|-------------|
-| `list_projects` | Filterable project list (featured, topic, language, limit) |
-| `get_project` | Single project by slug |
-| `refresh_screenshots` | Re-capture screenshots for given slugs |
-| `export_portfolio_json` | Write `projects.json` for portfolio |
-| `verify_project` | Run verification loop on a project |
-| `verification_stats` | Get cache hit/miss/token statistics |
-
-## Resource
-
-- `showcase://projects` — Returns full project array
-
-## Prompt
-
-- `write_project_case_study` — Generates markdown case study from project data
-
-## CLI Commands
+<details>
+<summary><b>🔔 Webhook Receiver & Development Scripts</b></summary>
 
 ```bash
-# Export projects to JSON (for portfolio)
-npm run export -- --out ./projects.json --verify
-
-# Verify projects
-npm run verify -- --all --max-rounds 2
-
-# Validate config
-node dist/index.js config
+# Start GitHub push/repository webhook receiver (port 3001)
+cd webhook-receiver && npm install && npm start
 ```
-
-## Webhook Receiver
-
-Run a separate process to handle GitHub push events:
 
 ```bash
-cd webhook-receiver
-npm install
-npm start
+npm run dev        # Watch mode
+npm run test       # Vitest suite
+npm run lint       # ESLint
+npm run typecheck  # TypeScript check
 ```
 
-Configure GitHub webhook to point to `http://your-host:3001/webhook/github` with events: `push`, `repository`.
+</details>
 
-## Portfolio Integration (Next.js Example)
+---
 
-See `examples/portfolio-integration/nextjs-portfolio/` for a complete Next.js 14+ App Router example that consumes the exported `projects.json`.
-
-```bash
-cd examples/portfolio-integration/nextjs-portfolio
-npm install
-# Copy projects.json to public/projects.json
-npm run dev
-```
-
-## Development
-
-```bash
-# Watch mode
-npm run dev
-
-# Run tests
-npm run test
-
-# Lint
-npm run lint
-
-# Typecheck
-npm run typecheck
-```
-
-## Architecture
-
-```
-GitHub API → GitHub Client → Enrichment → Verification → MCP Tools/Resources/Prompts
-                                      ↓
-                            Screenshots (Playwright) → GitHub Releases
-                                      ↓
-                            CLI Export → projects.json → Portfolio Site
-```
-
-## Security
-
-- No secrets in logs (stderr-only structured logging)
-- Private/localhost URLs blocked unless `ALLOW_PRIVATE_URLS=true`
-- Path traversal protection on output paths
-- Webhook signature verification
-- Zod validation on all inputs
-
-## License
-
-MIT
+<div align="center">
+<sub>Built with TypeScript, Octokit, Playwright & MCP SDK • MIT License</sub>
+</div>
