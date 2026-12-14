@@ -15,7 +15,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies
@@ -41,14 +41,19 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
-          working-directory: webhook-receiver
+          cache-dependency-path: |
+            package-lock.json
+            webhook-receiver/package-lock.json
+
+      - name: Install root dependencies
+        run: npm ci
 
       - name: Install webhook receiver dependencies
         run: npm ci
         working-directory: webhook-receiver
 
       - name: Typecheck webhook receiver
-        run: npx tsc --noEmit
+        run: ../node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --esModuleInterop --skipLibCheck index.ts
         working-directory: webhook-receiver
